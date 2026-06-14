@@ -290,7 +290,11 @@ static double g_atlas_scale = 1.0;
 
 static void gl_flush_glyph_caches (void);
 
-/* Resolve the render scale for frame F: the GL_SCALE override, else 1.  */
+/* Resolve the render scale for frame F: the GL_SCALE env override first,
+   then the GDK compositor scale on Wayland (HiDPI), else 1.  On Wayland the
+   compositor reports the output's physical-to-logical ratio via GDK; feeding
+   it here makes the FBO and the wl_egl_window match the physical resolution
+   so the blit is 1:1 and glyphs are rasterized at device pixels.  */
 static double
 gl_frame_scale (struct frame *f)
 {
@@ -300,6 +304,17 @@ gl_frame_scale (struct frame *f)
       double s = atof (env);
       if (s >= 1.0) return s;
     }
+#if defined HAVE_PGTK && defined GDK_WINDOWING_WAYLAND && defined HAVE_WAYLAND_EGL
+  if (g_dpy_type == GL_DPY_WAYLAND && f && FRAME_PGTK_P (f))
+    {
+      GdkWindow *gdk_win = FRAME_GDK_WINDOW (f);
+      if (gdk_win)
+        {
+          int s = gdk_window_get_scale_factor (gdk_win);
+          if (s >= 1) return (double) s;
+        }
+    }
+#endif
   (void) f;
   return 1.0;
 }
@@ -515,8 +530,10 @@ struct gl_frame_data
   EGLSurface surf;             /* on-screen window surface, or EGL_NO_SURFACE */
   unsigned long surf_win;      /* X window `surf' was created for (0 = none) */
 #if defined HAVE_PGTK && defined HAVE_WAYLAND_EGL
-  struct wl_egl_window *wl_win;  /* Wayland EGL window, or NULL */
-  struct wl_surface    *wl_surf; /* wl_surface wl_win is attached to */
+  struct wl_egl_window *wl_win;   /* Wayland EGL window, or NULL */
+  struct wl_surface    *wl_surf;  /* wl_surface wl_win is attached to */
+  struct wl_callback   *frame_cb; /* pending wl_surface.frame callback, or NULL */
+  bool frame_ready;               /* compositor signalled ready for next frame */
 #endif
   int surf_w, surf_h;          /* cached surface size (re-queried on resize) */
   bool clip_on;
@@ -1077,6 +1094,20 @@ gl_now (void)
   return (double) ts.tv_sec + (double) ts.tv_nsec / 1e9;
 }
 
+/* True when the animation pump may issue a present.  On Wayland we gate on
+   the compositor's wl_surface.frame callback (event-driven vsync) so the
+   pump submits at most one frame per vblank; on X11 and surfaceless we keep
+   the 12 ms time guard.  */
+static bool
+gl_swap_ok (struct gl_frame_data *fd)
+{
+#if defined HAVE_PGTK && defined HAVE_WAYLAND_EGL
+  if (g_dpy_type == GL_DPY_WAYLAND)
+    return fd->frame_ready;
+#endif
+  return gl_now () - fd->last_swap >= 0.012;
+}
+
 /* Ensure fd->surf is valid for the current frame window; return true when
    a swap-ready surface has been obtained.  Creates or recreates the EGL
    window surface when the native window handle changes.  Handles three
@@ -1218,6 +1249,25 @@ gl_ensure_egl_surface (struct gl_frame_data *fd)
 
 #endif /* !HAVE_PGTK */
 }
+
+/* wl_surface.frame callback: the compositor fires this once per displayed
+   frame to tell us when it is ready for the next submission.  We use it
+   as an event-driven vsync gate in the animation pump (gl_swap_ok), so the
+   pump never submits faster than the compositor can display.  */
+#if defined HAVE_PGTK && defined GDK_WINDOWING_WAYLAND && defined HAVE_WAYLAND_EGL
+static void
+gl_wl_frame_cb_done (void *data, struct wl_callback *cb, uint32_t serial)
+{
+  (void) serial;
+  struct gl_frame_data *fd = data;
+  wl_callback_destroy (cb);
+  fd->frame_cb = NULL;
+  fd->frame_ready = true;
+}
+static const struct wl_callback_listener gl_wl_frame_cb_listener = {
+  gl_wl_frame_cb_done
+};
+#endif /* HAVE_PGTK && GDK_WINDOWING_WAYLAND && HAVE_WAYLAND_EGL */
 
 /* Blit the finished static texture to the frame's on-screen window and swap.
    A no-op when the display is surfaceless (headless benchmark / capture).
@@ -1533,6 +1583,26 @@ gl_present_to_window (struct gl_frame_data *fd)
         goto retry_present;
       }
   }
+
+  /* On Wayland, request a wl_surface.frame callback so the compositor
+     signals when it is ready for the next frame (event-driven vsync).
+     This replaces the 12 ms time gate in the animation pump (gl_swap_ok).
+     Flush immediately so the compositor receives the request before the
+     next event-loop iteration.  Register after any size-recheck retry so
+     exactly one callback is pending after the final swap.  */
+#if defined HAVE_PGTK && defined GDK_WINDOWING_WAYLAND && defined HAVE_WAYLAND_EGL
+  if (g_dpy_type == GL_DPY_WAYLAND && fd->wl_surf)
+    {
+      if (fd->frame_cb)
+        { wl_callback_destroy (fd->frame_cb); fd->frame_cb = NULL; }
+      fd->frame_cb = wl_surface_frame (fd->wl_surf);
+      wl_callback_add_listener (fd->frame_cb, &gl_wl_frame_cb_listener, fd);
+      fd->frame_ready = false;
+      struct wl_display *wl_dpy =
+        gdk_wayland_display_get_wl_display (gdk_display_get_default ());
+      if (wl_dpy) wl_display_flush (wl_dpy);
+    }
+#endif
 
   /* Keep the window surface current (FBO rendering does not care which
      surface is bound), so the next frame needs no make-current at all.  */
@@ -2581,7 +2651,7 @@ gl_anim_tick (struct frame *f, double dt)
      swapchain (see last_swap in gl_frame_data).  The skipped motion still
      reaches the screen with the next tick or present.  */
   if (gl_anim_step (f, fd, dt)
-      && !fd->in_cycle && gl_now () - fd->last_swap >= 0.012)
+      && !fd->in_cycle && gl_swap_ok (fd))
     { gl_present_to_window (fd); fd->needs_present = false; }
   return g_gl_animations_enabled;
 }
@@ -2620,7 +2690,7 @@ gl_pump_tick (struct frame *f)
     fprintf (stderr, "[glpump] t=%.4f need=%d fade=%d in_cycle=%d gap=%.3f\n",
              now, need, fade, fd->in_cycle, now - fd->last_swap);
 
-  if (need && !fd->in_cycle && now - fd->last_swap >= 0.012)
+  if (need && !fd->in_cycle && gl_swap_ok (fd))
     { gl_present_to_window (fd); fd->needs_present = false; }
 
   return (g_gl_animations_enabled ? GL_PUMP_ANIM : 0)
@@ -2992,7 +3062,7 @@ gl_transition_tick (struct frame *f)
      lands right after a redisplay present has nothing to add; skipping
      it keeps the present rate at the refresh rate instead of flooding
      the swapchain (see last_swap in gl_frame_data).  */
-  if (gl_now () - fd->last_swap >= 0.012)
+  if (gl_swap_ok (fd))
     gl_present_to_window (fd);
   return fd->trans_dur > 0;
 }
@@ -3016,6 +3086,8 @@ gl_free_frame_data (struct frame *f)
             eglDestroySurface (g_dpy, fd->surf);
           }
 #if defined HAVE_PGTK && defined HAVE_WAYLAND_EGL
+        if (fd->frame_cb)
+          { wl_callback_destroy (fd->frame_cb); fd->frame_cb = NULL; }
         if (fd->wl_win)
           { wl_egl_window_destroy (fd->wl_win); fd->wl_win = NULL; }
 #endif
@@ -3326,7 +3398,7 @@ gl_video_tick (struct frame *f)
      presents, and a tick landing right after another present defers to
      it -- every present composites the video texture anyway.  */
   if (gl_video_pump (fd->video)
-      && !fd->in_cycle && gl_now () - fd->last_swap >= 0.012)
+      && !fd->in_cycle && gl_swap_ok (fd))
     { gl_present_to_window (fd); fd->needs_present = false; }
   return true;
 }
