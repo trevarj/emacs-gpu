@@ -83,7 +83,24 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 #include "font.h"
 #include "ftfont.h"
 #include "composite.h"
-#include "xterm.h"
+/* Platform terminal headers: PGTK (GTK/GDK) or X11.  They define mutually
+   exclusive frame macros (FRAME_X_WINDOW, FRAME_GDK_WINDOW, ...) and must
+   not be included together.  */
+#ifdef HAVE_PGTK
+# include "pgtkterm.h"
+# include <gtk/gtk.h>
+# ifdef GDK_WINDOWING_WAYLAND
+#  include <gdk/gdkwayland.h>
+#  ifdef HAVE_WAYLAND_EGL
+#   include <wayland-egl.h>
+#  endif
+# endif
+# ifdef GDK_WINDOWING_X11
+#  include <gdk/gdkx.h>
+# endif
+#else
+# include "xterm.h"
+#endif
 #include "gfxdrv.h"
 #include "glterm.h"
 
@@ -174,9 +191,10 @@ static bool      g_gl_ready = false;
 static EGLDisplay g_dpy = EGL_NO_DISPLAY;
 static EGLContext g_ctx = EGL_NO_CONTEXT;
 static EGLConfig  g_cfg;
-/* True when g_dpy is an X11-platform display (window surfaces are usable
-   for on-screen present); false for the surfaceless fallback.  */
-static bool      g_dpy_is_x11 = false;
+/* How g_dpy was created: determines whether window surfaces are available
+   and which native window type to use for on-screen present.  */
+enum gl_dpy_type { GL_DPY_SURFACELESS, GL_DPY_X11, GL_DPY_WAYLAND };
+static enum gl_dpy_type g_dpy_type = GL_DPY_SURFACELESS;
 /* Partial present support.  EGL_EXT_buffer_age reports how many swaps ago
    the current back buffer was last presented, which tells exactly which
    frames' changes it is missing; the present then blits only the union of
@@ -493,6 +511,10 @@ struct gl_frame_data
   bool needs_present;
   EGLSurface surf;             /* on-screen window surface, or EGL_NO_SURFACE */
   unsigned long surf_win;      /* X window `surf' was created for (0 = none) */
+#if defined HAVE_PGTK && defined HAVE_WAYLAND_EGL
+  struct wl_egl_window *wl_win;  /* Wayland EGL window, or NULL */
+  struct wl_surface    *wl_surf; /* wl_surface wl_win is attached to */
+#endif
   int surf_w, surf_h;          /* cached surface size (re-queried on resize) */
   bool clip_on;
   int clip_x, clip_y, clip_w, clip_h;   /* top-left logical */
@@ -599,31 +621,76 @@ gl_global_init (void)
     (PFNEGLGETPLATFORMDISPLAYEXTPROC)
     eglGetProcAddress ("eglGetPlatformDisplayEXT");
 
+  bool force_surfaceless = !!getenv ("GL_FORCE_SURFACELESS");
+
+#ifdef HAVE_PGTK
+  /* PGTK build: get the EGL display from GDK.  Try Wayland first (native
+     EGL surface support), fall back to X11 GDK backend if available.
+     GL_FORCE_SURFACELESS skips both, keeping the headless GPU path.  */
+  if (!force_surfaceless)
+    {
+      GdkDisplay *gdpy = gdk_display_get_default ();
+      if (gdpy)
+        {
+# ifdef GDK_WINDOWING_WAYLAND
+          if (GDK_IS_WAYLAND_DISPLAY (gdpy))
+            {
+              struct wl_display *wl_dpy =
+                gdk_wayland_display_get_wl_display (gdpy);
+              if (wl_dpy)
+                {
+                  if (get_dpy)
+                    g_dpy = get_dpy (EGL_PLATFORM_WAYLAND_KHR, wl_dpy, NULL);
+                  if (g_dpy == EGL_NO_DISPLAY)
+                    g_dpy = eglGetDisplay ((EGLNativeDisplayType) wl_dpy);
+                  if (g_dpy != EGL_NO_DISPLAY)
+                    g_dpy_type = GL_DPY_WAYLAND;
+                }
+            }
+# endif /* GDK_WINDOWING_WAYLAND */
+# ifdef GDK_WINDOWING_X11
+          if (g_dpy == EGL_NO_DISPLAY && GDK_IS_X11_DISPLAY (gdpy))
+            {
+              Display *xdpy = gdk_x11_display_get_xdisplay (gdpy);
+              if (xdpy)
+                {
+                  if (get_dpy)
+                    g_dpy = get_dpy (EGL_PLATFORM_X11_KHR, xdpy, NULL);
+                  if (g_dpy == EGL_NO_DISPLAY)
+                    g_dpy = eglGetDisplay ((EGLNativeDisplayType) xdpy);
+                  if (g_dpy != EGL_NO_DISPLAY)
+                    g_dpy_type = GL_DPY_X11;
+                }
+            }
+# endif /* GDK_WINDOWING_X11 */
+        }
+    }
+#else  /* !HAVE_PGTK: X11 build */
   /* Prefer an X11-platform display: it renders to FBOs exactly like the
      surfaceless one (so the headless capture path is unchanged), but it
      can also create window surfaces, which is what on-screen present
-     needs.  Fall back to surfaceless only when there is no X
-     connection (a pure batch run with no frame).  */
-  Display *xdpy = x_display_list ? x_display_list->display : NULL;
-  /* GL_FORCE_SURFACELESS keeps the surfaceless path even with an X
-     connection: on a DRI3-less X server (e.g. Xvfb) the X11 platform falls
-     back to llvmpipe, whereas surfaceless still reaches the real GPU.  Use
-     it for the headless GPU benchmark; on-screen present is then a no-op
-     (the FBO capture is unaffected).  */
-  if (getenv ("GL_FORCE_SURFACELESS"))
-    xdpy = NULL;
+     needs.  Fall back to surfaceless only when there is no X connection
+     (a pure batch run with no frame).
+     GL_FORCE_SURFACELESS keeps the surfaceless path even with an X
+     connection: on a DRI3-less X server (e.g. Xvfb) the X11 platform
+     falls back to llvmpipe, whereas surfaceless still reaches the real GPU.
+     Use it for the headless GPU benchmark.  */
+  Display *xdpy = (!force_surfaceless && x_display_list)
+                    ? x_display_list->display : NULL;
   if (xdpy && get_dpy)
     {
       g_dpy = get_dpy (EGL_PLATFORM_X11_KHR, xdpy, NULL);
       if (g_dpy != EGL_NO_DISPLAY)
-        g_dpy_is_x11 = true;
+        g_dpy_type = GL_DPY_X11;
     }
   if (g_dpy == EGL_NO_DISPLAY && xdpy)
     {
       g_dpy = eglGetDisplay ((EGLNativeDisplayType) xdpy);
       if (g_dpy != EGL_NO_DISPLAY)
-        g_dpy_is_x11 = true;
+        g_dpy_type = GL_DPY_X11;
     }
+#endif /* !HAVE_PGTK */
+
   if (g_dpy == EGL_NO_DISPLAY && get_dpy)
     g_dpy = get_dpy (EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
   if (g_dpy == EGL_NO_DISPLAY)
@@ -635,8 +702,8 @@ gl_global_init (void)
   if (!eglBindAPI (EGL_OPENGL_ES_API)) return false;
 
   EGLint cfg_attr[] = {
-    EGL_SURFACE_TYPE, g_dpy_is_x11 ? (EGL_WINDOW_BIT | EGL_PBUFFER_BIT)
-                                   : EGL_PBUFFER_BIT,
+    EGL_SURFACE_TYPE, (g_dpy_type != GL_DPY_SURFACELESS)
+                        ? (EGL_WINDOW_BIT | EGL_PBUFFER_BIT) : EGL_PBUFFER_BIT,
     EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
     EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
     EGL_NONE
@@ -950,44 +1017,156 @@ gl_now (void)
   return (double) ts.tv_sec + (double) ts.tv_nsec / 1e9;
 }
 
-/* Blit the finished static texture to the frame's on-screen X window and
-   swap.  A no-op on the surfaceless fallback display (no window surfaces);
-   the FBO still holds the frame for gl_capture_frame either way.  */
+/* Ensure fd->surf is valid for the current frame window; return true when
+   a swap-ready surface has been obtained.  Creates or recreates the EGL
+   window surface when the native window handle changes.  Handles three
+   cases: X11 (non-PGTK), PGTK/Wayland, and PGTK/X11 (GDK over X11).
+   The shared blit-and-swap logic that follows is identical for all.  */
+static bool
+gl_ensure_egl_surface (struct gl_frame_data *fd)
+{
+  struct frame *f = fd->f;
+  if (!f) return false;
+  if (g_dpy_type == GL_DPY_SURFACELESS) return false;
+
+#ifdef HAVE_PGTK
+  if (!FRAME_PGTK_P (f)) return false;
+
+# if defined GDK_WINDOWING_WAYLAND && defined HAVE_WAYLAND_EGL
+  if (g_dpy_type == GL_DPY_WAYLAND)
+    {
+      GdkWindow *gdk_win = FRAME_GDK_WINDOW (f);
+      if (!gdk_win) return false;
+      struct wl_surface *wl_surf =
+        gdk_wayland_window_get_wl_surface (gdk_win);
+      if (!wl_surf) return false;
+
+      if (fd->surf == EGL_NO_SURFACE || fd->wl_surf != wl_surf)
+        {
+          /* Destroy any stale EGL surface and wl_egl_window first.  */
+          if (fd->surf != EGL_NO_SURFACE)
+            {
+              if (g_bound_known && g_bound_surf == fd->surf)
+                {
+                  eglMakeCurrent (g_dpy, EGL_NO_SURFACE,
+                                  EGL_NO_SURFACE, g_ctx);
+                  g_bound_surf = EGL_NO_SURFACE;
+                }
+              eglDestroySurface (g_dpy, fd->surf);
+              fd->surf = EGL_NO_SURFACE;
+            }
+          if (fd->wl_win)
+            { wl_egl_window_destroy (fd->wl_win); fd->wl_win = NULL; }
+          int w = fd->w > 0 ? fd->w : 1;
+          int h = fd->h > 0 ? fd->h : 1;
+          fd->wl_win = wl_egl_window_create (wl_surf, w, h);
+          fd->wl_surf = wl_surf;
+          if (!fd->wl_win) return false;
+          fd->surf = eglCreateWindowSurface (g_dpy, g_cfg,
+                                             (EGLNativeWindowType) fd->wl_win,
+                                             NULL);
+          if (fd->surf == EGL_NO_SURFACE)
+            {
+              wl_egl_window_destroy (fd->wl_win);
+              fd->wl_win = NULL;
+              return false;
+            }
+          fd->surf_win = 0;
+          for (int i = 0; i < GL_SWAP_RING; i++)
+            { gl_dirty_clear (&fd->swap_dirty[i]);
+              fd->swap_dirty[i].all = true; }
+          fd->surf_w = fd->surf_h = -1;
+        }
+      else
+        {
+          /* Wayland requires an explicit resize when the frame size changes;
+             the EGL surface dimensions update on the next eglSwapBuffers.  */
+          int w = fd->w > 0 ? fd->w : 1;
+          int h = fd->h > 0 ? fd->h : 1;
+          wl_egl_window_resize (fd->wl_win, w, h, 0, 0);
+        }
+      return true;
+    }
+# endif /* GDK_WINDOWING_WAYLAND && HAVE_WAYLAND_EGL */
+
+# ifdef GDK_WINDOWING_X11
+  if (g_dpy_type == GL_DPY_X11)
+    {
+      GdkWindow *gdk_win = FRAME_GDK_WINDOW (f);
+      if (!gdk_win) return false;
+      unsigned long xid = (unsigned long) gdk_x11_window_get_xid (gdk_win);
+      if (!xid) return false;
+      if (fd->surf == EGL_NO_SURFACE || fd->surf_win != xid)
+        {
+          if (fd->surf != EGL_NO_SURFACE)
+            {
+              if (g_bound_known && g_bound_surf == fd->surf)
+                {
+                  eglMakeCurrent (g_dpy, EGL_NO_SURFACE,
+                                  EGL_NO_SURFACE, g_ctx);
+                  g_bound_surf = EGL_NO_SURFACE;
+                }
+              eglDestroySurface (g_dpy, fd->surf);
+            }
+          fd->surf = eglCreateWindowSurface (g_dpy, g_cfg,
+                                             (EGLNativeWindowType) xid, NULL);
+          fd->surf_win = xid;
+          if (fd->surf == EGL_NO_SURFACE) return false;
+          for (int i = 0; i < GL_SWAP_RING; i++)
+            { gl_dirty_clear (&fd->swap_dirty[i]);
+              fd->swap_dirty[i].all = true; }
+          fd->surf_w = fd->surf_h = -1;
+        }
+      return true;
+    }
+# endif /* GDK_WINDOWING_X11 */
+
+  return false;  /* unrecognised GDK backend */
+
+#else  /* !HAVE_PGTK: X11 build */
+
+  if (!FRAME_X_P (f)) return false;
+  Window win = FRAME_X_WINDOW (f);
+  if (!win) return false;
+  if (fd->surf == EGL_NO_SURFACE || fd->surf_win != (unsigned long) win)
+    {
+      if (fd->surf != EGL_NO_SURFACE)
+        {
+          if (g_bound_known && g_bound_surf == fd->surf)
+            {
+              eglMakeCurrent (g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g_ctx);
+              g_bound_surf = EGL_NO_SURFACE;
+            }
+          eglDestroySurface (g_dpy, fd->surf);
+        }
+      fd->surf = eglCreateWindowSurface (g_dpy, g_cfg,
+                                         (EGLNativeWindowType) win, NULL);
+      fd->surf_win = (unsigned long) win;
+      if (fd->surf == EGL_NO_SURFACE) return false;
+      for (int i = 0; i < GL_SWAP_RING; i++)
+        { gl_dirty_clear (&fd->swap_dirty[i]); fd->swap_dirty[i].all = true; }
+      fd->surf_w = fd->surf_h = -1;
+    }
+  return true;
+
+#endif /* !HAVE_PGTK */
+}
+
+/* Blit the finished static texture to the frame's on-screen window and swap.
+   A no-op when the display is surfaceless (headless benchmark / capture).
+   The FBO still holds the frame for gl_capture_frame either way.  */
 static void
 gl_present_to_window (struct gl_frame_data *fd)
 {
-  if (!g_dpy_is_x11) return;
   struct frame *f = fd->f;
-  if (!f || !FRAME_X_P (f)) return;
-  Window win = FRAME_X_WINDOW (f);
-  if (!win) return;
+  if (!f) return;
 
   /* Quads queued for this frame target its FBO; emit them before the
      draw framebuffer switches to the window.  */
   if (g_glyph_batch_fd == fd)
     gl_flush_glyph_batch ();
 
-  /* Create (or recreate, if the window id changed) the window surface.  */
-  if (fd->surf == EGL_NO_SURFACE || fd->surf_win != (unsigned long) win)
-    {
-      if (fd->surf != EGL_NO_SURFACE)
-        {
-          if (g_bound_known && g_bound_surf == fd->surf)
-            { eglMakeCurrent (g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g_ctx);
-              g_bound_surf = EGL_NO_SURFACE; }
-          eglDestroySurface (g_dpy, fd->surf);
-        }
-      fd->surf = eglCreateWindowSurface (g_dpy, g_cfg,
-                                         (EGLNativeWindowType) win, NULL);
-      fd->surf_win = (unsigned long) win;
-      if (fd->surf == EGL_NO_SURFACE)
-        return;            /* present unavailable; FBO still has the frame */
-      /* A fresh surface has no usable swap history: poison the ring so the
-         age-based repair falls back to full blits until it refills.  */
-      for (int i = 0; i < GL_SWAP_RING; i++)
-        { gl_dirty_clear (&fd->swap_dirty[i]); fd->swap_dirty[i].all = true; }
-      fd->surf_w = fd->surf_h = -1;     /* size unknown: query below */
-    }
+  if (!gl_ensure_egl_surface (fd)) return;
 
   if (!gl_bind_surface (fd->surf))
     return;
@@ -2751,6 +2930,10 @@ gl_free_frame_data (struct frame *f)
                 g_bound_surf = EGL_NO_SURFACE; }
             eglDestroySurface (g_dpy, fd->surf);
           }
+#if defined HAVE_PGTK && defined HAVE_WAYLAND_EGL
+        if (fd->wl_win)
+          { wl_egl_window_destroy (fd->wl_win); fd->wl_win = NULL; }
+#endif
         if (fd->fbo) glDeleteFramebuffers (1, &fd->fbo);
         if (fd->scratch_fbo) glDeleteFramebuffers (1, &fd->scratch_fbo);
         if (fd->tex) glDeleteTextures (1, &fd->tex);
