@@ -2715,7 +2715,18 @@ gl_pump_tick (struct frame *f)
   if (need && !fd->in_cycle && gl_swap_ok (fd))
     { gl_present_to_window (fd); fd->needs_present = false; }
 
-  return (g_gl_animations_enabled ? GL_PUMP_ANIM : 0)
+  /* For overlay-based cursor modes (spring, torpedo, bursts) the pump must
+     keep ticking to advance physics even on quiet frames, so return ANIM
+     unconditionally when such a mode is active.
+     For BLOCK cursor (no overlay) return ANIM only while something actually
+     moved this tick; the Lisp timer stops when the screen is static and
+     restarts at the next animation event, eliminating the spurious 30-fps
+     presents that cause flicker on Wayland when the pump runs forever idle.  */
+  bool anim_live = g_gl_animations_enabled
+    && (g_gl_cursor_mode != GL_CURSOR_BLOCK
+        || need
+        || gl_anim_overlay_active (fd));
+  return (anim_live ? GL_PUMP_ANIM : 0)
     | (fade ? GL_PUMP_FADE : 0)
     | (fd->video ? GL_PUMP_VIDEO : 0);
 }
