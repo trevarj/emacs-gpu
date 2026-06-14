@@ -687,7 +687,21 @@ gl_global_init (void)
   if (g_dpy == EGL_NO_DISPLAY) return false;
 
   EGLint maj, min;
-  if (!eglInitialize (g_dpy, &maj, &min)) return false;
+  if (!eglInitialize (g_dpy, &maj, &min))
+    {
+      /* The native display (Wayland or X11) could not initialize EGL.
+         This happens on weston headless (pixman backend, no GPU driver)
+         or on X11 servers without EGL support.  Fall back to the
+         surfaceless/pbuffer path so FBO capture still works.  */
+      g_dpy = EGL_NO_DISPLAY;
+      g_dpy_type = GL_DPY_SURFACELESS;
+      if (get_dpy)
+        g_dpy = get_dpy (EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+      if (g_dpy == EGL_NO_DISPLAY)
+        g_dpy = eglGetDisplay (EGL_DEFAULT_DISPLAY);
+      if (g_dpy == EGL_NO_DISPLAY) return false;
+      if (!eglInitialize (g_dpy, &maj, &min)) return false;
+    }
   if (!eglBindAPI (EGL_OPENGL_ES_API)) return false;
 
   EGLint cfg_attr[] = {
