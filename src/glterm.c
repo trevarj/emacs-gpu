@@ -690,9 +690,8 @@ gl_global_init (void)
   if (!eglInitialize (g_dpy, &maj, &min))
     {
       /* The native display (Wayland or X11) could not initialize EGL.
-         This happens on weston headless (pixman backend, no GPU driver)
-         or on X11 servers without EGL support.  Fall back to the
-         surfaceless/pbuffer path so FBO capture still works.  */
+         This happens on some X11 servers without EGL support.  Fall back
+         to the surfaceless/pbuffer path so FBO capture still works.  */
       g_dpy = EGL_NO_DISPLAY;
       g_dpy_type = GL_DPY_SURFACELESS;
       if (get_dpy)
@@ -713,7 +712,31 @@ gl_global_init (void)
   };
   EGLint n = 0;
   if (!eglChooseConfig (g_dpy, cfg_attr, &g_cfg, 1, &n) || n < 1)
-    return false;
+    {
+      /* The native EGL display (Wayland or X11) has no matching GLES3 configs.
+         This happens on weston headless (pure pixman/software, no GPU EGL).
+         Terminate the native display and retry with the surfaceless path so
+         that FBO capture and headless testing still work.  */
+      if (g_dpy_type != GL_DPY_SURFACELESS)
+        {
+          eglTerminate (g_dpy);
+          g_dpy = EGL_NO_DISPLAY;
+          g_dpy_type = GL_DPY_SURFACELESS;
+          if (get_dpy)
+            g_dpy = get_dpy (EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+          if (g_dpy == EGL_NO_DISPLAY)
+            g_dpy = eglGetDisplay (EGL_DEFAULT_DISPLAY);
+          if (g_dpy == EGL_NO_DISPLAY) return false;
+          if (!eglInitialize (g_dpy, &maj, &min)) return false;
+          /* Rebuild config attrs: surfaceless uses PBUFFER_BIT only.  */
+          cfg_attr[1] = EGL_PBUFFER_BIT;
+          n = 0;
+          if (!eglChooseConfig (g_dpy, cfg_attr, &g_cfg, 1, &n) || n < 1)
+            return false;
+        }
+      else
+        return false;
+    }
 
   EGLint ctx_attr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
   g_ctx = eglCreateContext (g_dpy, g_cfg, EGL_NO_CONTEXT, ctx_attr);
