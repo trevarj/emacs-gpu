@@ -1218,6 +1218,13 @@ gl_ensure_egl_surface (struct gl_frame_data *fd)
                               g_wl_subcompositor, fd->wl_surf, parent_surf);
               wl_subsurface_set_position (fd->wl_sub, 0, 0);
               wl_subsurface_set_desync (fd->wl_sub);
+              /* Clear input region: our subsurface is purely for rendering;
+                 all pointer/keyboard input must reach GDK's parent surface.
+                 The Wayland default (infinite region) would steal events.  */
+              struct wl_region *empty = wl_compositor_create_region (wl_comp);
+              wl_surface_set_input_region (fd->wl_surf, empty);
+              wl_region_destroy (empty);
+              wl_surface_commit (fd->wl_surf);
             }
           else
             fd->wl_surf = parent_surf; /* legacy fallback, may flicker */
