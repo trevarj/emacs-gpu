@@ -1263,6 +1263,14 @@ gl_wl_frame_cb_done (void *data, struct wl_callback *cb, uint32_t serial)
   wl_callback_destroy (cb);
   fd->frame_cb = NULL;
   fd->frame_ready = true;
+  /* If a redisplay present was deferred while waiting for this callback
+     (needs_present set in gl_drv_end_frame), issue it now.  The EGL
+     context is still current from the last gl_present_to_window call.  */
+  if (fd->needs_present)
+    {
+      gl_present_to_window (fd);
+      fd->needs_present = false;
+    }
 }
 static const struct wl_callback_listener gl_wl_frame_cb_listener = {
   gl_wl_frame_cb_done
@@ -1619,9 +1627,20 @@ gl_drv_end_frame (struct frame *f, bool present_p)
   g_cur = NULL;
   if (present_p)
     {
-      /* The swap in the present flushes; no explicit glFlush needed.  */
-      gl_present_to_window (fd);
-      fd->needs_present = false;
+      /* On Wayland the compositor signals readiness via wl_surface.frame; a
+         second present before that callback fires submits to a swapchain slot
+         that still holds the content from two frames ago, producing visible
+         flicker.  Defer until gl_swap_ok so at most one swap per vblank goes
+         out; the pump or the next redisplay will flush needs_present.
+         On X11 / surfaceless the time-gate in gl_swap_ok guards the pump;
+         non-pump presents are rare enough that the 12 ms gap is never hit,
+         so we leave them unconditional to keep input latency minimal.  */
+#if defined HAVE_PGTK && defined HAVE_WAYLAND_EGL
+      if (g_dpy_type == GL_DPY_WAYLAND && !gl_swap_ok (fd))
+        { glFlush (); fd->needs_present = true; }
+      else
+#endif
+        { gl_present_to_window (fd); fd->needs_present = false; }
     }
   else
     {
@@ -2892,7 +2911,7 @@ gl_frame_up_to_date (struct frame *f)
     {
       FRAME_MOUSE_UPDATE (f);
       struct gl_frame_data *fd = gl_get_frame_data (f);
-      if (fd && fd->needs_present)
+      if (fd && fd->needs_present && gl_swap_ok (fd))
         {
           gl_present_to_window (fd);
           fd->needs_present = false;
