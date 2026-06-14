@@ -530,10 +530,12 @@ struct gl_frame_data
   EGLSurface surf;             /* on-screen window surface, or EGL_NO_SURFACE */
   unsigned long surf_win;      /* X window `surf' was created for (0 = none) */
 #if defined HAVE_PGTK && defined HAVE_WAYLAND_EGL
-  struct wl_egl_window *wl_win;   /* Wayland EGL window, or NULL */
-  struct wl_surface    *wl_surf;  /* wl_surface wl_win is attached to */
-  struct wl_callback   *frame_cb; /* pending wl_surface.frame callback, or NULL */
-  bool frame_ready;               /* compositor signalled ready for next frame */
+  struct wl_egl_window *wl_win;        /* Wayland EGL window, or NULL */
+  struct wl_surface    *wl_surf;       /* child wl_surface for EGL (frame callbacks) */
+  struct wl_surface    *wl_parent_surf;/* GDK's wl_surface (parent of our subsurface) */
+  struct wl_subsurface *wl_sub;        /* wl_subsurface linking child to parent */
+  struct wl_callback   *frame_cb;      /* pending wl_surface.frame callback, or NULL */
+  bool frame_ready;                    /* compositor signalled ready for next frame */
 #endif
   int surf_w, surf_h;          /* cached surface size (re-queried on resize) */
   bool clip_on;
@@ -629,6 +631,47 @@ gl_program (const char *vs, const char *fs)
   return p;
 }
 
+#if defined HAVE_PGTK && defined HAVE_WAYLAND_EGL
+/* Global wl_subcompositor used to create GPU subsurfaces.  Queried once
+   from the Wayland registry so we do not need to repeat the roundtrip on
+   every frame enable.  */
+static struct wl_subcompositor *g_wl_subcompositor;
+
+static void
+gl_wl_reg_global (void *data, struct wl_registry *reg,
+                  uint32_t name, const char *iface, uint32_t version)
+{
+  (void) data; (void) version;
+  if (strcmp (iface, "wl_subcompositor") == 0)
+    g_wl_subcompositor
+      = wl_registry_bind (reg, name, &wl_subcompositor_interface, 1);
+}
+
+static void
+gl_wl_reg_remove (void *data, struct wl_registry *reg, uint32_t name)
+{ (void) data; (void) reg; (void) name; }
+
+static const struct wl_registry_listener gl_wl_reg_listener = {
+  gl_wl_reg_global, gl_wl_reg_remove,
+};
+
+/* Bind Wayland globals (wl_subcompositor) via a one-shot registry roundtrip.
+   Safe to call multiple times; does nothing after the first successful run.  */
+static void
+gl_wl_init_registry (void)
+{
+  if (g_wl_subcompositor) return;
+  GdkDisplay *gdpy = gdk_display_get_default ();
+  if (!gdpy || !GDK_IS_WAYLAND_DISPLAY (gdpy)) return;
+  struct wl_display *wl_dpy = gdk_wayland_display_get_wl_display (gdpy);
+  if (!wl_dpy) return;
+  struct wl_registry *reg = wl_display_get_registry (wl_dpy);
+  if (!reg) return;
+  wl_registry_add_listener (reg, &gl_wl_reg_listener, NULL);
+  wl_display_roundtrip (wl_dpy);
+}
+#endif /* HAVE_PGTK && HAVE_WAYLAND_EGL */
+
 /* Bring up the process-wide EGL surfaceless context and the shared GL
    objects.  Returns false on failure (the caller keeps the platform
    backend).  */
@@ -664,7 +707,10 @@ gl_global_init (void)
                   if (g_dpy == EGL_NO_DISPLAY)
                     g_dpy = eglGetDisplay ((EGLNativeDisplayType) wl_dpy);
                   if (g_dpy != EGL_NO_DISPLAY)
-                    g_dpy_type = GL_DPY_WAYLAND;
+                    {
+                      g_dpy_type = GL_DPY_WAYLAND;
+                      gl_wl_init_registry ();
+                    }
                 }
             }
 # endif /* GDK_WINDOWING_WAYLAND */
@@ -1128,13 +1174,13 @@ gl_ensure_egl_surface (struct gl_frame_data *fd)
     {
       GdkWindow *gdk_win = FRAME_GDK_WINDOW (f);
       if (!gdk_win) return false;
-      struct wl_surface *wl_surf =
+      struct wl_surface *parent_surf =
         gdk_wayland_window_get_wl_surface (gdk_win);
-      if (!wl_surf) return false;
+      if (!parent_surf) return false;
 
-      if (fd->surf == EGL_NO_SURFACE || fd->wl_surf != wl_surf)
+      if (fd->surf == EGL_NO_SURFACE || fd->wl_parent_surf != parent_surf)
         {
-          /* Destroy any stale EGL surface and wl_egl_window first.  */
+          /* Tear down stale EGL surface, wl_egl_window, and subsurface.  */
           if (fd->surf != EGL_NO_SURFACE)
             {
               if (g_bound_known && g_bound_surf == fd->surf)
@@ -1148,10 +1194,35 @@ gl_ensure_egl_surface (struct gl_frame_data *fd)
             }
           if (fd->wl_win)
             { wl_egl_window_destroy (fd->wl_win); fd->wl_win = NULL; }
+          if (fd->wl_sub)
+            { wl_subsurface_destroy (fd->wl_sub); fd->wl_sub = NULL; }
+          if (fd->wl_surf && fd->wl_surf != fd->wl_parent_surf)
+            { wl_surface_destroy (fd->wl_surf); fd->wl_surf = NULL; }
+
           int w = fd->w > 0 ? fd->w : 1;
           int h = fd->h > 0 ? fd->h : 1;
-          fd->wl_win = wl_egl_window_create (wl_surf, w, h);
-          fd->wl_surf = wl_surf;
+          fd->wl_parent_surf = parent_surf;
+
+          /* Render into a wl_subsurface so that GDK's own shm frame
+             commits to the parent surface never conflict with our EGL
+             frames.  The subsurface is desync: it presents independently
+             of any GDK parent commit.  Fall back to using the parent
+             surface directly when wl_subcompositor is unavailable.  */
+          GdkDisplay *gdpy = gdk_display_get_default ();
+          struct wl_compositor *wl_comp =
+            gdk_wayland_display_get_wl_compositor (gdpy);
+          if (wl_comp && g_wl_subcompositor)
+            {
+              fd->wl_surf = wl_compositor_create_surface (wl_comp);
+              fd->wl_sub  = wl_subcompositor_get_subsurface (
+                              g_wl_subcompositor, fd->wl_surf, parent_surf);
+              wl_subsurface_set_position (fd->wl_sub, 0, 0);
+              wl_subsurface_set_desync (fd->wl_sub);
+            }
+          else
+            fd->wl_surf = parent_surf; /* legacy fallback, may flicker */
+
+          fd->wl_win = wl_egl_window_create (fd->wl_surf, w, h);
           if (!fd->wl_win) return false;
           fd->surf = eglCreateWindowSurface (g_dpy, g_cfg,
                                              (EGLNativeWindowType) fd->wl_win,
@@ -2720,8 +2791,8 @@ gl_pump_tick (struct frame *f)
      unconditionally when such a mode is active.
      For BLOCK cursor (no overlay) return ANIM only while something actually
      moved this tick; the Lisp timer stops when the screen is static and
-     restarts at the next animation event, eliminating the spurious 30-fps
-     presents that cause flicker on Wayland when the pump runs forever idle.  */
+     restarts at the next animation event, eliminating spurious presents on
+     idle frames.  */
   bool anim_live = g_gl_animations_enabled
     && (g_gl_cursor_mode != GL_CURSOR_BLOCK
         || need
@@ -3123,6 +3194,10 @@ gl_free_frame_data (struct frame *f)
           { wl_callback_destroy (fd->frame_cb); fd->frame_cb = NULL; }
         if (fd->wl_win)
           { wl_egl_window_destroy (fd->wl_win); fd->wl_win = NULL; }
+        if (fd->wl_sub)
+          { wl_subsurface_destroy (fd->wl_sub); fd->wl_sub = NULL; }
+        if (fd->wl_surf && fd->wl_surf != fd->wl_parent_surf)
+          { wl_surface_destroy (fd->wl_surf); fd->wl_surf = NULL; }
 #endif
         if (fd->fbo) glDeleteFramebuffers (1, &fd->fbo);
         if (fd->scratch_fbo) glDeleteFramebuffers (1, &fd->scratch_fbo);
