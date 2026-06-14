@@ -725,11 +725,21 @@ gl_global_init (void)
     }
   if (!eglBindAPI (EGL_OPENGL_ES_API)) return false;
 
+  /* Wayland DRM configs typically expose only 10:10:10:2 formats; requesting
+     EGL_ALPHA_SIZE=8 would exclude them.  Use 0 (no minimum) so both
+     XRGB2101010 and ARGB8888 configs match.  X11/surfaceless have standard
+     RGBA8888 configs, so keep 8 there.  Wayland surfaces are always opaque
+     (the compositor composites the frame) so alpha depth does not matter.
+     Wayland configs also lack EGL_PBUFFER_BIT; request only EGL_WINDOW_BIT. */
   EGLint cfg_attr[] = {
-    EGL_SURFACE_TYPE, (g_dpy_type != GL_DPY_SURFACELESS)
-                        ? (EGL_WINDOW_BIT | EGL_PBUFFER_BIT) : EGL_PBUFFER_BIT,
+    EGL_SURFACE_TYPE, (g_dpy_type == GL_DPY_SURFACELESS)
+                        ? EGL_PBUFFER_BIT
+                        : (g_dpy_type == GL_DPY_WAYLAND)
+                          ? EGL_WINDOW_BIT
+                          : (EGL_WINDOW_BIT | EGL_PBUFFER_BIT),
     EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-    EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+    EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+    EGL_ALPHA_SIZE, (g_dpy_type == GL_DPY_WAYLAND) ? 0 : 8,
     EGL_NONE
   };
   EGLint n = 0;
@@ -750,8 +760,10 @@ gl_global_init (void)
             g_dpy = eglGetDisplay (EGL_DEFAULT_DISPLAY);
           if (g_dpy == EGL_NO_DISPLAY) return false;
           if (!eglInitialize (g_dpy, &maj, &min)) return false;
-          /* Rebuild config attrs: surfaceless uses PBUFFER_BIT only.  */
+          /* Rebuild config attrs: surfaceless uses PBUFFER_BIT only with
+             standard RGBA8888 configs (restore alpha=8).  */
           cfg_attr[1] = EGL_PBUFFER_BIT;
+          cfg_attr[11] = 8;
           n = 0;
           if (!eglChooseConfig (g_dpy, cfg_attr, &g_cfg, 1, &n) || n < 1)
             return false;
