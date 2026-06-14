@@ -95,9 +95,11 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 #   include <wayland-egl.h>
 #  endif
 # endif
-# ifdef GDK_WINDOWING_X11
-#  include <gdk/gdkx.h>
-# endif
+/* gdkx.h is intentionally NOT included: it brings in X11/Xlib.h which
+   conflicts with pgtkgui.h's own X11-compatible typedefs (Window, Display,
+   XRectangle).  PGTK/X11 EGL surfaces are not supported in this build;
+   PGTK sessions on X11 fall back to surfaceless rendering (FBO capture
+   still works).  Add support later using dlsym to avoid the header clash.  */
 #else
 # include "xterm.h"
 #endif
@@ -648,21 +650,8 @@ gl_global_init (void)
                 }
             }
 # endif /* GDK_WINDOWING_WAYLAND */
-# ifdef GDK_WINDOWING_X11
-          if (g_dpy == EGL_NO_DISPLAY && GDK_IS_X11_DISPLAY (gdpy))
-            {
-              Display *xdpy = gdk_x11_display_get_xdisplay (gdpy);
-              if (xdpy)
-                {
-                  if (get_dpy)
-                    g_dpy = get_dpy (EGL_PLATFORM_X11_KHR, xdpy, NULL);
-                  if (g_dpy == EGL_NO_DISPLAY)
-                    g_dpy = eglGetDisplay ((EGLNativeDisplayType) xdpy);
-                  if (g_dpy != EGL_NO_DISPLAY)
-                    g_dpy_type = GL_DPY_X11;
-                }
-            }
-# endif /* GDK_WINDOWING_X11 */
+      /* PGTK/X11: not supported (gdkx.h conflicts with pgtkgui.h typedefs).
+         Falls through to surfaceless below.  */
         }
     }
 #else  /* !HAVE_PGTK: X11 build */
@@ -1089,39 +1078,7 @@ gl_ensure_egl_surface (struct gl_frame_data *fd)
     }
 # endif /* GDK_WINDOWING_WAYLAND && HAVE_WAYLAND_EGL */
 
-# ifdef GDK_WINDOWING_X11
-  if (g_dpy_type == GL_DPY_X11)
-    {
-      GdkWindow *gdk_win = FRAME_GDK_WINDOW (f);
-      if (!gdk_win) return false;
-      unsigned long xid = (unsigned long) gdk_x11_window_get_xid (gdk_win);
-      if (!xid) return false;
-      if (fd->surf == EGL_NO_SURFACE || fd->surf_win != xid)
-        {
-          if (fd->surf != EGL_NO_SURFACE)
-            {
-              if (g_bound_known && g_bound_surf == fd->surf)
-                {
-                  eglMakeCurrent (g_dpy, EGL_NO_SURFACE,
-                                  EGL_NO_SURFACE, g_ctx);
-                  g_bound_surf = EGL_NO_SURFACE;
-                }
-              eglDestroySurface (g_dpy, fd->surf);
-            }
-          fd->surf = eglCreateWindowSurface (g_dpy, g_cfg,
-                                             (EGLNativeWindowType) xid, NULL);
-          fd->surf_win = xid;
-          if (fd->surf == EGL_NO_SURFACE) return false;
-          for (int i = 0; i < GL_SWAP_RING; i++)
-            { gl_dirty_clear (&fd->swap_dirty[i]);
-              fd->swap_dirty[i].all = true; }
-          fd->surf_w = fd->surf_h = -1;
-        }
-      return true;
-    }
-# endif /* GDK_WINDOWING_X11 */
-
-  return false;  /* unrecognised GDK backend */
+  return false;  /* Wayland not available or not on a Wayland session */
 
 #else  /* !HAVE_PGTK: X11 build */
 
@@ -2299,7 +2256,13 @@ gl_drv_frame_background (struct frame *f)
 static unsigned long
 gl_drv_cursor_color (struct frame *f)
 {
+  /* xterm.h names this cursor_pixel; pgtkterm.h names it cursor_color.
+     FRAME_CURSOR_COLOR is only defined in pgtkterm.h, so branch explicitly.  */
+#ifdef HAVE_PGTK
+  return FRAME_CURSOR_COLOR (f);
+#else
   return FRAME_X_OUTPUT (f)->cursor_pixel;
+#endif
 }
 
 static struct gfx_driver gl_gfx_driver =
