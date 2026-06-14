@@ -1250,6 +1250,9 @@ gl_ensure_egl_surface (struct gl_frame_data *fd)
 #endif /* !HAVE_PGTK */
 }
 
+/* Forward declaration needed by gl_wl_frame_cb_done below.  */
+static void gl_present_to_window (struct gl_frame_data *fd);
+
 /* wl_surface.frame callback: the compositor fires this once per displayed
    frame to tell us when it is ready for the next submission.  We use it
    as an event-driven vsync gate in the animation pump (gl_swap_ok), so the
