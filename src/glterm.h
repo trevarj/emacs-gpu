@@ -26,6 +26,10 @@ struct frame;
 /* Bring up the EGL context; true when the GL backend is usable.  */
 extern bool gl_backend_available (void);
 
+/* Return a static string naming the active EGL display type:
+   "surfaceless", "x11", or "wayland".  */
+extern const char *gl_display_type_name (void);
+
 /* Enable the GL backend on F (context + per-frame target + driver).  */
 extern bool gl_enable_for_frame (struct frame *f);
 

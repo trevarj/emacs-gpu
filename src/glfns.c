@@ -68,6 +68,18 @@ DEFUN ("gpu-device-name", Fgl_device_name, Sgl_device_name, 0, 0, 0,
   return r ? build_string ((const char *) r) : Qnil;
 }
 
+DEFUN ("gpu-display-type", Fgl_display_type, Sgl_display_type, 0, 0, 0,
+       doc: /* Return the EGL display type as a string.
+Possible values: \"surfaceless\", \"x11\", \"wayland\".
+\"surfaceless\" means the GPU renders off-screen (FBO capture works but
+no on-screen present); \"wayland\" means a real Wayland EGL window surface
+is used for on-screen present.  */)
+  (void)
+{
+  if (!gl_backend_available ()) return Qnil;
+  return build_string (gl_display_type_name ());
+}
+
 /* -----------------------------------------------------------------------
    gpu-enable-for-frame
    ----------------------------------------------------------------------- */
@@ -512,6 +524,7 @@ syms_of_glfns (void)
 {
   defsubr (&Sgl_backend_p);
   defsubr (&Sgl_device_name);
+  defsubr (&Sgl_display_type);
   defsubr (&Sgl_enable_for_frame);
   defsubr (&Sgl_capture_frame);
   defsubr (&Sgl_transition_start);

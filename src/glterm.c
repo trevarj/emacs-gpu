@@ -52,6 +52,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 
 #ifdef HAVE_GFX_GL
 
+#include <dlfcn.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,9 +98,9 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 # endif
 /* gdkx.h is intentionally NOT included: it brings in X11/Xlib.h which
    conflicts with pgtkgui.h's own X11-compatible typedefs (Window, Display,
-   XRectangle).  PGTK/X11 EGL surfaces are not supported in this build;
-   PGTK sessions on X11 fall back to surfaceless rendering (FBO capture
-   still works).  Add support later using dlsym to avoid the header clash.  */
+   XRectangle).  Instead we use dlsym at runtime to obtain the GDK X11
+   helpers (gdk_x11_display_get_xdisplay, gdk_x11_window_get_xid), avoiding
+   the header conflict while still enabling on-screen present for PGTK+X11.  */
 #else
 # include "xterm.h"
 #endif
@@ -650,8 +651,29 @@ gl_global_init (void)
                 }
             }
 # endif /* GDK_WINDOWING_WAYLAND */
-      /* PGTK/X11: not supported (gdkx.h conflicts with pgtkgui.h typedefs).
-         Falls through to surfaceless below.  */
+          /* PGTK/X11 session (GDK_BACKEND=x11 or Wayland unavailable):
+             obtain the underlying X Display* via dlsym so we never include
+             gdkx.h (which conflicts with pgtkgui.h typedefs).  */
+          if (g_dpy == EGL_NO_DISPLAY)
+            {
+              typedef void *(*get_xdisplay_fn) (GdkDisplay *);
+              get_xdisplay_fn gx =
+                (get_xdisplay_fn) dlsym (RTLD_DEFAULT,
+                                         "gdk_x11_display_get_xdisplay");
+              if (gx)
+                {
+                  void *xdpy = gx (gdpy);
+                  if (xdpy)
+                    {
+                      if (get_dpy)
+                        g_dpy = get_dpy (EGL_PLATFORM_X11_KHR, xdpy, NULL);
+                      if (g_dpy == EGL_NO_DISPLAY)
+                        g_dpy = eglGetDisplay ((EGLNativeDisplayType) xdpy);
+                      if (g_dpy != EGL_NO_DISPLAY)
+                        g_dpy_type = GL_DPY_X11;
+                    }
+                }
+            }
         }
     }
 #else  /* !HAVE_PGTK: X11 build */
@@ -1115,7 +1137,46 @@ gl_ensure_egl_surface (struct gl_frame_data *fd)
     }
 # endif /* GDK_WINDOWING_WAYLAND && HAVE_WAYLAND_EGL */
 
-  return false;  /* Wayland not available or not on a Wayland session */
+  /* PGTK/X11: the EGL display was obtained from the X11 Display* via dlsym
+     in gl_global_init.  Get the XID of GDK's backing X window the same way
+     to avoid including gdkx.h (conflicts with pgtkgui.h typedefs).  */
+  if (g_dpy_type == GL_DPY_X11)
+    {
+      GdkWindow *gdk_win = FRAME_GDK_WINDOW (f);
+      if (!gdk_win) return false;
+      typedef uintptr_t (*get_xid_fn) (GdkWindow *);
+      get_xid_fn gx =
+        (get_xid_fn) dlsym (RTLD_DEFAULT, "gdk_x11_window_get_xid");
+      if (!gx) return false;
+      uintptr_t xid = gx (gdk_win);
+      if (!xid) return false;
+
+      if (fd->surf == EGL_NO_SURFACE || fd->surf_win != xid)
+        {
+          if (fd->surf != EGL_NO_SURFACE)
+            {
+              if (g_bound_known && g_bound_surf == fd->surf)
+                {
+                  eglMakeCurrent (g_dpy, EGL_NO_SURFACE,
+                                  EGL_NO_SURFACE, g_ctx);
+                  g_bound_surf = EGL_NO_SURFACE;
+                }
+              eglDestroySurface (g_dpy, fd->surf);
+            }
+          fd->surf = eglCreateWindowSurface (g_dpy, g_cfg,
+                                             (EGLNativeWindowType) xid,
+                                             NULL);
+          fd->surf_win = xid;
+          if (fd->surf == EGL_NO_SURFACE) return false;
+          for (int i = 0; i < GL_SWAP_RING; i++)
+            { gl_dirty_clear (&fd->swap_dirty[i]);
+              fd->swap_dirty[i].all = true; }
+          fd->surf_w = fd->surf_h = -1;
+        }
+      return true;
+    }
+
+  return false;  /* Wayland not available and not on an X11 PGTK session */
 
 #else  /* !HAVE_PGTK: X11 build */
 
@@ -2809,6 +2870,18 @@ bool
 gl_backend_available (void)
 {
   return gl_global_init ();
+}
+
+const char *
+gl_display_type_name (void)
+{
+  switch (g_dpy_type)
+    {
+    case GL_DPY_SURFACELESS: return "surfaceless";
+    case GL_DPY_X11:         return "x11";
+    case GL_DPY_WAYLAND:     return "wayland";
+    default:                 return "unknown";
+    }
 }
 
 /* Enable the GL backend on frame F: bring up the context, allocate the
