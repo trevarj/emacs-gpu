@@ -5682,8 +5682,8 @@ if test "${with_gl}" = yes; then
   if test "${opsys}" = darwin; then
     AC_MSG_ERROR([--with-gl targets X11 systems; use --with-mtl on macOS.])
   fi
-  if test "${HAVE_X_WINDOWS}" != yes; then
-    AC_MSG_ERROR([--with-gl requires the X11 build (do not pass --without-x).])
+  if test "${HAVE_X_WINDOWS}" != yes && test "${window_system}" != pgtk; then
+    AC_MSG_ERROR([--with-gl requires the X11 or pgtk build.])
   fi
   if test "${HAVE_FREETYPE}" != yes; then
     AC_MSG_ERROR([--with-gl requires the FreeType font backend.])
@@ -5694,10 +5694,24 @@ if test "${with_gl}" = yes; then
 (on Debian/Ubuntu: libegl-dev libgles-dev).])])
   if test "${HAVE_GFX_GL}" = yes; then
     GL_OBJ="gfxterm.o glterm.o glfns.o"
+    if test "${window_system}" = pgtk; then
+      GL_OBJ="$GL_OBJ glpgtk.o"
+    fi
     GL_LIBS="$GFX_GL_LIBS"
     CFLAGS="$CFLAGS $GFX_GL_CFLAGS"
     AC_DEFINE([HAVE_GFX_GL], [1],
       [Define to 1 if you are using the OpenGL GPU drawing backend.])
+    dnl On pgtk the on-screen surface is a wl_egl_window over a child
+    dnl wl_subsurface (src/glpgtk.c), so we also need wayland-egl.
+    if test "${window_system}" = pgtk; then
+      EMACS_CHECK_MODULES([GFX_WL], [wayland-egl],
+        [HAVE_GFX_WL=yes],
+        [AC_MSG_ERROR([--with-gl on pgtk requires wayland-egl development files.])])
+      GL_LIBS="$GL_LIBS $GFX_WL_LIBS"
+      CFLAGS="$CFLAGS $GFX_WL_CFLAGS"
+      AC_DEFINE([HAVE_GFX_GL_PGTK], [1],
+        [Define to 1 when the OpenGL GPU backend targets the pgtk/Wayland build.])
+    fi
     dnl Inline video (gpu-video-*) is optional: it needs GStreamer to
     dnl decode into RGBA frames the OpenGL driver uploads as a texture.
     dnl Without it the GL backend builds fine, just without video.

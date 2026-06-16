@@ -64,6 +64,11 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "font.h"
 #include "xsettings.h"
 #include "emacsgtkfixed.h"
+#ifdef HAVE_GFX_GL_PGTK
+#include "gfxdrv.h"
+#include "glterm.h"
+#include "glpgtk.h"
+#endif
 
 #ifdef GDK_WINDOWING_WAYLAND
 #include <gdk/gdkwayland.h>
@@ -451,6 +456,12 @@ pgtk_free_frame_resources (struct frame *f)
   hlinfo = MOUSE_HL_INFO (f);
 
   block_input ();
+
+#ifdef HAVE_GFX_GL_PGTK
+  /* Release GPU-backend resources (no-op if this frame was never GPU'd). */
+  gl_free_frame_data (f);
+  gl_pgtk_destroy (f);
+#endif
 
   pgtk_unlink_touch_points (f);
 #ifdef HAVE_XWIDGETS
@@ -4804,7 +4815,17 @@ pgtk_buffer_flipping_unblocked_hook (struct frame *f)
 {
   block_input ();
   flip_cr_context (f);
-  gtk_widget_queue_draw (FRAME_GTK_WIDGET (f));
+#ifdef HAVE_GFX_GL_PGTK
+  /* On a GPU frame the wl_subsurface is presented directly by the GL backend
+     and pgtk_handle_draw no-ops, so a GTK draw here is pure waste: GDK clears
+     and software-composites the whole window buffer
+     (gdk_window_begin_draw_frame -> cairo_fill -> pixman_fill, ~27ms on a
+     HiDPI frame) every redisplay, which was the dominant input-latency cost
+     (the GPU port neutralized the frame_up_to_date queue_draw but missed this
+     one).  Skip it; the subsurface present already put the pixels on screen.  */
+  if (!gfx_frame_gpu_p (f))
+#endif
+    gtk_widget_queue_draw (FRAME_GTK_WIDGET (f));
   unblock_input ();
 }
 
@@ -5045,6 +5066,12 @@ pgtk_handle_draw (GtkWidget *widget, cairo_t *cr, gpointer *data)
     {
       cairo_surface_t *src = NULL;
       f = pgtk_any_window_to_frame (win);
+#ifdef HAVE_GFX_GL_PGTK
+      /* On a GPU frame the GL subsurface is composited by the server;
+	 the cairo image surface is unused, so skip the blit.  */
+      if (f != NULL && gfx_frame_gpu_p (f))
+	return TRUE;
+#endif
       if (f != NULL)
 	{
 	  src = FRAME_X_OUTPUT (f)->cr_surface_visible_bell;

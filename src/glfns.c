@@ -83,8 +83,8 @@ FRAME must be a live graphical X frame.  Returns t on success.  */)
   CHECK_LIVE_FRAME (frame);
   struct frame *f = XFRAME (frame);
 
-  if (!FRAME_X_P (f))
-    error ("gpu-enable-for-frame: FRAME must be an X (GTK/X11) frame");
+  if ((!FRAME_X_P (f) && !FRAME_PGTK_P (f)))
+    error ("gpu-enable-for-frame: FRAME must be an X11 or pgtk frame");
 
   block_input ();
   bool ok = gl_enable_for_frame (f);
@@ -164,7 +164,7 @@ The argument order matches the Metal backend so gpu.el drives both.  */)
   CHECK_LIVE_FRAME (frame);
   CHECK_NUMBER (duration);
   struct frame *f = XFRAME (frame);
-  if (!FRAME_X_P (f)) return Qnil;
+  if ((!FRAME_X_P (f) && !FRAME_PGTK_P (f))) return Qnil;
   bool ok;
   block_input ();
   ok = gl_transition_start (f, XFLOATINT (duration));
@@ -183,7 +183,7 @@ timer (the OpenGL backend has no display-link to drive it otherwise).  */)
   if (NILP (frame)) frame = selected_frame;
   CHECK_LIVE_FRAME (frame);
   struct frame *f = XFRAME (frame);
-  if (!FRAME_X_P (f)) return Qnil;
+  if ((!FRAME_X_P (f) && !FRAME_PGTK_P (f))) return Qnil;
   bool active;
   block_input ();
   active = gl_transition_tick (f);
@@ -213,7 +213,7 @@ one replaces the previous.  Returns t on success.  */)
   if (NILP (frame)) frame = selected_frame;
   CHECK_LIVE_FRAME (frame);
   struct frame *f = XFRAME (frame);
-  if (!FRAME_X_P (f)) return Qnil;
+  if ((!FRAME_X_P (f) && !FRAME_PGTK_P (f))) return Qnil;
   CHECK_STRING (file);
   CHECK_FIXNUM (x); CHECK_FIXNUM (y);
   CHECK_FIXNUM (width); CHECK_FIXNUM (height);
@@ -462,7 +462,7 @@ while animations are enabled, nil otherwise.  */)
   if (NILP (frame)) frame = selected_frame;
   if (!FRAME_LIVE_P (XFRAME (frame))) return Qnil;
   struct frame *f = XFRAME (frame);
-  if (!FRAME_X_P (f)) return Qnil;
+  if ((!FRAME_X_P (f) && !FRAME_PGTK_P (f))) return Qnil;
   double step = NILP (dt) ? 0.033 : XFLOATINT (dt);
   bool on;
   block_input ();
@@ -485,7 +485,7 @@ running, 4 = video open); 0 lets the timer cancel itself.  */)
   if (NILP (frame)) frame = selected_frame;
   if (!FRAME_LIVE_P (XFRAME (frame))) return make_fixnum (0);
   struct frame *f = XFRAME (frame);
-  if (!FRAME_X_P (f)) return make_fixnum (0);
+  if ((!FRAME_X_P (f) && !FRAME_PGTK_P (f))) return make_fixnum (0);
   int mask;
   block_input ();
   mask = gl_pump_tick (f);

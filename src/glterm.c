@@ -83,9 +83,18 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 #include "font.h"
 #include "ftfont.h"
 #include "composite.h"
+#ifdef HAVE_PGTK
+#include "pgtkterm.h"
+#include <gdk/gdkwayland.h>
+#include <wayland-egl.h>
+#else
 #include "xterm.h"
+#endif
 #include "gfxdrv.h"
 #include "glterm.h"
+#ifdef HAVE_GFX_GL_PGTK
+#include "glpgtk.h"
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Color helper: the policy hands us `unsigned long' face pixels.  On a
@@ -174,9 +183,9 @@ static bool      g_gl_ready = false;
 static EGLDisplay g_dpy = EGL_NO_DISPLAY;
 static EGLContext g_ctx = EGL_NO_CONTEXT;
 static EGLConfig  g_cfg;
-/* True when g_dpy is an X11-platform display (window surfaces are usable
-   for on-screen present); false for the surfaceless fallback.  */
-static bool      g_dpy_is_x11 = false;
+/* True when g_dpy can create on-screen window surfaces (X11 or Wayland
+   platform display); false for the surfaceless fallback.  */
+static bool      g_dpy_onscreen = false;
 /* Partial present support.  EGL_EXT_buffer_age reports how many swaps ago
    the current back buffer was last presented, which tells exactly which
    frames' changes it is missing; the present then blits only the union of
@@ -269,6 +278,21 @@ static double g_atlas_scale = 1.0;
 
 static void gl_flush_glyph_caches (void);
 
+#ifdef HAVE_GFX_GL_PGTK
+/* The INTEGER buffer scale GTK uses for F's surfaces.  GTK3 has no fractional
+   scaling: on a 1.5x output it renders at integer scale 2 and the compositor
+   downscales.  Wayland's wl_surface buffer scale is integer too, so the GPU
+   FBO, the wl_egl_window buffer size, and wl_surface_set_buffer_scale must all
+   use THIS value (not the fractional FRAME_SCALE_FACTOR) to stay consistent.  */
+static int
+gl_pgtk_scale (struct frame *f)
+{
+  GdkWindow *w = gtk_widget_get_window (FRAME_GTK_WIDGET (f));
+  int s = w ? gdk_window_get_scale_factor (w) : 1;
+  return s < 1 ? 1 : s;
+}
+#endif
+
 /* Resolve the render scale for frame F: the GL_SCALE override, else 1.  */
 static double
 gl_frame_scale (struct frame *f)
@@ -279,6 +303,11 @@ gl_frame_scale (struct frame *f)
       double s = atof (env);
       if (s >= 1.0) return s;
     }
+#ifdef HAVE_GFX_GL_PGTK
+  /* Match GTK's integer buffer scale so the FBO size equals the surface size. */
+  if (FRAME_PGTK_P (f))
+    return (double) gl_pgtk_scale (f);
+#endif
   (void) f;
   return 1.0;
 }
@@ -492,7 +521,8 @@ struct gl_frame_data
   bool in_cycle;
   bool needs_present;
   EGLSurface surf;             /* on-screen window surface, or EGL_NO_SURFACE */
-  unsigned long surf_win;      /* X window `surf' was created for (0 = none) */
+  unsigned long surf_win;      /* native window `surf' was created for (0 = none):
+                                  X window XID, or the wl_egl_window pointer */
   int surf_w, surf_h;          /* cached surface size (re-queried on resize) */
   bool clip_on;
   int clip_x, clip_y, clip_w, clip_h;   /* top-left logical */
@@ -604,26 +634,49 @@ gl_global_init (void)
      can also create window surfaces, which is what on-screen present
      needs.  Fall back to surfaceless only when there is no X
      connection (a pure batch run with no frame).  */
-  Display *xdpy = x_display_list ? x_display_list->display : NULL;
-  /* GL_FORCE_SURFACELESS keeps the surfaceless path even with an X
+  /* GL_FORCE_SURFACELESS keeps the surfaceless path even with a display
      connection: on a DRI3-less X server (e.g. Xvfb) the X11 platform falls
      back to llvmpipe, whereas surfaceless still reaches the real GPU.  Use
      it for the headless GPU benchmark; on-screen present is then a no-op
      (the FBO capture is unaffected).  */
+#ifdef HAVE_PGTK
+  /* pgtk: get the Wayland display from GDK and use the Wayland EGL
+     platform.  Renders to FBOs exactly like surfaceless, but can also
+     create window surfaces (a wl_egl_window over our subsurface).  */
+  struct wl_display *wldpy = NULL;
+  GdkDisplay *gdpy = gdk_display_get_default ();
+  if (gdpy && GDK_IS_WAYLAND_DISPLAY (gdpy))
+    wldpy = gdk_wayland_display_get_wl_display (gdpy);
+  if (getenv ("GL_FORCE_SURFACELESS"))
+    wldpy = NULL;
+  if (wldpy && get_dpy)
+    {
+      g_dpy = get_dpy (EGL_PLATFORM_WAYLAND_KHR, wldpy, NULL);
+      if (g_dpy != EGL_NO_DISPLAY)
+        g_dpy_onscreen = true;
+    }
+#else
+  /* Prefer an X11-platform display: it renders to FBOs exactly like the
+     surfaceless one (so the headless capture path is unchanged), but it
+     can also create window surfaces, which is what on-screen present
+     needs.  Fall back to surfaceless only when there is no X
+     connection (a pure batch run with no frame).  */
+  Display *xdpy = x_display_list ? x_display_list->display : NULL;
   if (getenv ("GL_FORCE_SURFACELESS"))
     xdpy = NULL;
   if (xdpy && get_dpy)
     {
       g_dpy = get_dpy (EGL_PLATFORM_X11_KHR, xdpy, NULL);
       if (g_dpy != EGL_NO_DISPLAY)
-        g_dpy_is_x11 = true;
+        g_dpy_onscreen = true;
     }
   if (g_dpy == EGL_NO_DISPLAY && xdpy)
     {
       g_dpy = eglGetDisplay ((EGLNativeDisplayType) xdpy);
       if (g_dpy != EGL_NO_DISPLAY)
-        g_dpy_is_x11 = true;
+        g_dpy_onscreen = true;
     }
+#endif
   if (g_dpy == EGL_NO_DISPLAY && get_dpy)
     g_dpy = get_dpy (EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
   if (g_dpy == EGL_NO_DISPLAY)
@@ -635,8 +688,8 @@ gl_global_init (void)
   if (!eglBindAPI (EGL_OPENGL_ES_API)) return false;
 
   EGLint cfg_attr[] = {
-    EGL_SURFACE_TYPE, g_dpy_is_x11 ? (EGL_WINDOW_BIT | EGL_PBUFFER_BIT)
-                                   : EGL_PBUFFER_BIT,
+    EGL_SURFACE_TYPE, g_dpy_onscreen ? (EGL_WINDOW_BIT | EGL_PBUFFER_BIT)
+                                     : EGL_PBUFFER_BIT,
     EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
     EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
     EGL_NONE
@@ -823,15 +876,22 @@ gl_rasterize_glyph (struct font *font, unsigned int glyph_id,
   if (!face) return NULL;
 
   /* HiDPI: re-hint and rasterize at physical resolution so the atlas
-     bitmap is crisp at the (physical) draw site.  cairo activates its
-     own FT size on the next lock, so overriding the ppem here is safe.
-     The bitmap, bearings and box come out in physical pixels (what the
-     draw path expects); the advance is converted back to logical.  */
+     bitmap is crisp at the (physical) draw site.  The target ppem is
+     derived from cairo's font matrix (the immutable logical size), NOT
+     from face->size->metrics.x_ppem: that field holds the value WE set on
+     the previous glyph (cairo does not reset the shared FT face between
+     locks), so multiplying it by `s` again compounds x2 per glyph -- the
+     glyphs grow exponentially until they fly off the FBO.  The matrix is
+     stable, so every glyph re-hints to the same physical ppem.  At scale 1
+     this is a no-op (the proven path).  The bitmap, bearings and box come
+     out in physical pixels; the advance is converted back to logical.  */
   double s = g_atlas_scale;
   if (s != 1.0 && face->size)
     {
-      FT_UInt xp = (FT_UInt) lround (face->size->metrics.x_ppem * s);
-      FT_UInt yp = (FT_UInt) lround (face->size->metrics.y_ppem * s);
+      cairo_matrix_t fm;
+      cairo_scaled_font_get_font_matrix (sf, &fm);
+      FT_UInt xp = (FT_UInt) lround (fm.xx * s);
+      FT_UInt yp = (FT_UInt) lround (fm.yy * s);
       if (xp > 0 && yp > 0)
         FT_Set_Pixel_Sizes (face, xp, yp);
     }
@@ -950,25 +1010,67 @@ gl_now (void)
   return (double) ts.tv_sec + (double) ts.tv_nsec / 1e9;
 }
 
-/* Blit the finished static texture to the frame's on-screen X window and
+/* Return the native window for F's on-screen present, and its physical
+   (w,h).  X: the frame's window XID.  pgtk: a wl_egl_window over the text
+   area.  Returns 0/NULL when unavailable.  */
+static EGLNativeWindowType
+gl_native_window (struct frame *f, int *w, int *h)
+{
+#ifdef HAVE_GFX_GL_PGTK
+  if (!FRAME_PGTK_P (f)) return (EGLNativeWindowType) 0;
+  /* The edit widget's GdkWindow resolves to the SHARED toplevel wl_surface
+     (diagnosed Phase 2: edit_surf == outer_surf), so our subsurface is a
+     child of the whole window.  It must therefore be positioned at the edit
+     widget's origin WITHIN the toplevel (below the external menu/tool bars,
+     which GTK draws on the parent) and sized to the edit widget's allocation
+     -- not at (0,0)/FRAME_PIXEL_*, which left the menubar covered and a black
+     bar uncovered at the bottom.  FRAME_PIXEL_* are logical; the FBO renders
+     at gl_frame_scale (= integer monitor scale), so the buffer is physical
+     and the surface buffer-scale is that same factor.  */
+  int scale = gl_pgtk_scale (f);
+  GtkWidget *ew = FRAME_GTK_WIDGET (f);
+  GtkWidget *top = FRAME_GTK_OUTER_WIDGET (f);
+  GtkAllocation a;
+  gtk_widget_get_allocation (ew, &a);
+  int ox = 0, oy = 0;            /* edit-area origin in the toplevel (logical) */
+  if (top && top != ew)
+    gtk_widget_translate_coordinates (ew, top, 0, 0, &ox, &oy);
+  int lw = a.width  > 0 ? a.width  : FRAME_PIXEL_WIDTH (f);
+  int lh = a.height > 0 ? a.height : FRAME_PIXEL_HEIGHT (f);
+  int pw = lw * scale, ph = lh * scale;
+  struct wl_egl_window *win = gl_pgtk_ensure_window (f, ox, oy, pw, ph, scale);
+  if (w) *w = pw;
+  if (h) *h = ph;
+  return (EGLNativeWindowType) win;
+#else
+  if (!FRAME_X_P (f)) return (EGLNativeWindowType) 0;
+  Window xwin = FRAME_X_WINDOW (f);
+  if (w) *w = FRAME_PIXEL_WIDTH (f);
+  if (h) *h = FRAME_PIXEL_HEIGHT (f);
+  return (EGLNativeWindowType) xwin;
+#endif
+}
+
+/* Blit the finished static texture to the frame's on-screen window and
    swap.  A no-op on the surfaceless fallback display (no window surfaces);
    the FBO still holds the frame for gl_capture_frame either way.  */
 static void
 gl_present_to_window (struct gl_frame_data *fd)
 {
-  if (!g_dpy_is_x11) return;
+  if (!g_dpy_onscreen) return;
   struct frame *f = fd->f;
-  if (!f || !FRAME_X_P (f)) return;
-  Window win = FRAME_X_WINDOW (f);
-  if (!win) return;
+  if (!f) return;
+  int nat_w = 0, nat_h = 0;
+  EGLNativeWindowType nwin = gl_native_window (f, &nat_w, &nat_h);
+  if (!nwin) return;
 
   /* Quads queued for this frame target its FBO; emit them before the
      draw framebuffer switches to the window.  */
   if (g_glyph_batch_fd == fd)
     gl_flush_glyph_batch ();
 
-  /* Create (or recreate, if the window id changed) the window surface.  */
-  if (fd->surf == EGL_NO_SURFACE || fd->surf_win != (unsigned long) win)
+  /* Create (or recreate, if the native window changed) the window surface.  */
+  if (fd->surf == EGL_NO_SURFACE || fd->surf_win != (unsigned long) nwin)
     {
       if (fd->surf != EGL_NO_SURFACE)
         {
@@ -978,8 +1080,8 @@ gl_present_to_window (struct gl_frame_data *fd)
           eglDestroySurface (g_dpy, fd->surf);
         }
       fd->surf = eglCreateWindowSurface (g_dpy, g_cfg,
-                                         (EGLNativeWindowType) win, NULL);
-      fd->surf_win = (unsigned long) win;
+                                         (EGLNativeWindowType) nwin, NULL);
+      fd->surf_win = (unsigned long) nwin;
       if (fd->surf == EGL_NO_SURFACE)
         return;            /* present unavailable; FBO still has the frame */
       /* A fresh surface has no usable swap history: poison the ring so the
@@ -988,6 +1090,11 @@ gl_present_to_window (struct gl_frame_data *fd)
         { gl_dirty_clear (&fd->swap_dirty[i]); fd->swap_dirty[i].all = true; }
       fd->surf_w = fd->surf_h = -1;     /* size unknown: query below */
     }
+
+#ifdef HAVE_GFX_GL_PGTK
+  /* Keep the Wayland buffer sized to the text rect across resizes. */
+  gl_pgtk_resize (f, nat_w, nat_h);
+#endif
 
   if (!gl_bind_surface (fd->surf))
     return;
@@ -1231,6 +1338,11 @@ gl_present_to_window (struct gl_frame_data *fd)
     if (finish == -1) finish = getenv ("GL_PRESENT_FINISH") ? 1 : 0;
     if (finish) glFinish ();
   }
+#ifdef HAVE_GFX_GL_PGTK
+  /* Arm a frame callback on the subsurface; the swap below commits it, so
+     the compositor releases the next present when this buffer is on screen. */
+  gl_pgtk_arm_frame (f);
+#endif
   EGLBoolean swapped;
   if (partial_enabled && g_swap_damage && !overlay && !fd->dirty.all
       && fd->dirty.n > 0 && sw == fd->w && sh == fd->h)
@@ -1246,6 +1358,26 @@ gl_present_to_window (struct gl_frame_data *fd)
         }
       swapped = g_swap_damage (g_dpy, fd->surf, rects, fd->dirty.n);
     }
+#ifdef HAVE_GFX_GL_PGTK
+  else if (g_swap_damage)
+    {
+      /* We always full-blit the FBO to the back buffer, but Emacs's
+         redisplay only re-draws the glyphs that changed (e.g. just the
+         line-number column after a scroll; the rest of each line is
+         identical text the scroll-blit preserved).  Mesa then derives a
+         PARTIAL wayland damage from what was drawn, so a damage-tracking
+         compositor (wlroots/niri) recomposites only those strips and leaves
+         the scrolled-in rows stale.  Force full-surface damage to match the
+         full blit.  Damage the SURFACE extent (sw,sh), not the FBO (fd->w,h):
+         the surface is sized to the edit-widget allocation, a couple of rows
+         taller than the whole-row FBO, and the blit stretches the FBO over
+         it.  Damaging only the FBO size left an undamaged band -- the screen
+         top in GL bottom-left coords -- so the first couple of lines stuck.  */
+      EGLint full_rect[4] = { 0, 0, sw > fd->w ? sw : fd->w,
+                              sh > fd->h ? sh : fd->h };
+      swapped = g_swap_damage (g_dpy, fd->surf, full_rect, 1);
+    }
+#endif
   else
     swapped = eglSwapBuffers (g_dpy, fd->surf);
 
@@ -1303,9 +1435,22 @@ gl_drv_end_frame (struct frame *f, bool present_p)
   g_cur = NULL;
   if (present_p)
     {
-      /* The swap in the present flushes; no explicit glFlush needed.  */
-      gl_present_to_window (fd);
-      fd->needs_present = false;
+#ifdef HAVE_GFX_GL_PGTK
+      /* Event-driven vsync: on Wayland the compositor signals readiness via
+         wl_surface.frame.  Presenting a second frame before that callback
+         fires submits to a swapchain slot still holding old content -> stale
+         bands / overwritten text during scroll.  Defer (don't drop) until the
+         next redisplay or flush finds the frame ready; the deferred frame
+         coalesces the latest FBO content.  */
+      if (FRAME_PGTK_P (f) && !gl_pgtk_frame_ready (f))
+        { glFlush (); fd->needs_present = true; }
+      else
+#endif
+        {
+          /* The swap in the present flushes; no explicit glFlush needed.  */
+          gl_present_to_window (fd);
+          fd->needs_present = false;
+        }
     }
   else
     {
@@ -2120,7 +2265,11 @@ gl_drv_frame_background (struct frame *f)
 static unsigned long
 gl_drv_cursor_color (struct frame *f)
 {
+#ifdef HAVE_GFX_GL_PGTK
+  return FRAME_X_OUTPUT (f)->cursor_color;
+#else
   return FRAME_X_OUTPUT (f)->cursor_pixel;
+#endif
 }
 
 static struct gfx_driver gl_gfx_driver =
@@ -2570,13 +2719,48 @@ gl_frame_up_to_date (struct frame *f)
     {
       FRAME_MOUSE_UPDATE (f);
       struct gl_frame_data *fd = gl_get_frame_data (f);
-      if (fd && fd->needs_present)
+      bool ready = true;
+#ifdef HAVE_GFX_GL_PGTK
+      if (FRAME_PGTK_P (f)) ready = gl_pgtk_frame_ready (f);
+#endif
+      if (fd && fd->needs_present && ready)
         {
           gl_present_to_window (fd);
           fd->needs_present = false;
         }
     }
 }
+
+#ifdef HAVE_GFX_GL_PGTK
+/* Mark every leaf window's desired matrix no_scrolling_p so dispnew redraws
+   scrolled rows instead of calling scroll_run.  On the pgtk wl_subsurface the
+   FBO-internal scroll-blit (gl_drv_copy_region) does not surface through the
+   present -- the rows Emacs MOVES instead of redrawing (the
+   next-screen-context-lines overlap) stick on screen -- so we forgo the
+   scroll-blit optimization (a full redraw is cheap on the GPU) for a correct
+   display.  Runs at update_begin, before dispnew's scrolling_window.  */
+static void
+gl_pgtk_no_scroll (Lisp_Object window)
+{
+  while (!NILP (window))
+    {
+      struct window *w = XWINDOW (window);
+      if (WINDOWP (w->contents))
+        gl_pgtk_no_scroll (w->contents);
+      else if (w->desired_matrix)
+        w->desired_matrix->no_scrolling_p = true;
+      window = w->next;
+    }
+}
+
+static void
+gl_update_begin (struct frame *f)
+{
+  if (FRAME_PGTK_P (f) && gl_get_frame_data (f))
+    gl_pgtk_no_scroll (FRAME_ROOT_WINDOW (f));
+  gfx_update_begin (f);
+}
+#endif
 
 void
 gl_patch_terminal_rif (struct frame *f)
@@ -2608,14 +2792,23 @@ gl_patch_terminal_rif (struct frame *f)
 
   term->rif = gl_x_rif_copy;
 
-  if (term->update_begin_hook != gfx_update_begin)
+  bool first_patch = (term->update_begin_hook != gfx_update_begin);
+#ifdef HAVE_GFX_GL_PGTK
+  first_patch = first_patch && (term->update_begin_hook != gl_update_begin);
+#endif
+  if (first_patch)
     {
       gfx_fallback.update_begin     = term->update_begin_hook;
       gfx_fallback.update_end       = term->update_end_hook;
       gfx_fallback.clear_frame      = term->clear_frame_hook;
       gfx_fallback.frame_up_to_date = term->frame_up_to_date_hook;
     }
+#ifdef HAVE_GFX_GL_PGTK
+  term->update_begin_hook     = FRAME_PGTK_P (f) ? gl_update_begin
+                                                 : gfx_update_begin;
+#else
   term->update_begin_hook     = gfx_update_begin;
+#endif
   term->update_end_hook       = gl_update_end;
   term->clear_frame_hook      = gfx_clear_frame;
   term->frame_up_to_date_hook = gl_frame_up_to_date;
